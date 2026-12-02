@@ -4424,8 +4424,13 @@ impl Connection {
                     ..
                 }) => {
                     if !self.state.is_drained() {
-                        self.state
-                            .move_to_drained(Some(conn_err), &mut self.endpoint_events);
+                        // A stateless reset while draining keeps the close reason already received.
+                        let error = if self.state.is_draining() {
+                            None
+                        } else {
+                            Some(conn_err)
+                        };
+                        self.state.move_to_drained(error, &mut self.endpoint_events);
                     }
                 }
                 ConnectionError::TimedOut => {

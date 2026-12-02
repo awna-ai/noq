@@ -259,6 +259,10 @@ impl State {
         matches!(self.inner, InnerState::Drained { .. })
     }
 
+    pub(super) fn is_draining(&self) -> bool {
+        matches!(self.inner, InnerState::Draining { .. })
+    }
+
     pub(super) fn take_error(&mut self) -> Option<ConnectionError> {
         match &mut self.inner {
             InnerState::Draining { error, is_local } => {
