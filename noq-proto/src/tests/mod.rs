@@ -456,6 +456,76 @@ fn duplicate_stateless_reset_emits_single_draining() {
     assert_eq!(drained, 1, "expected exactly one Drained event");
 }
 
+/// A stateless reset while draining must preserve the peer's unread application close reason.
+#[test]
+fn stateless_reset_while_draining_keeps_close_reason() {
+    let _guard = subscribe();
+    let mut key_material = vec![0; 64];
+    let mut rng = rand::rng();
+    rng.fill_bytes(&mut key_material);
+    let reset_key = hmac::Key::new(hmac::HMAC_SHA256, &key_material);
+    rng.fill_bytes(&mut key_material);
+
+    let mut endpoint_config = EndpointConfig::new(Arc::new(reset_key));
+    endpoint_config.cid_generator(Arc::new(move || {
+        Box::new(HashedConnectionIdGenerator::from_key(0))
+    }));
+    let endpoint_config = Arc::new(endpoint_config);
+
+    let mut pair = Pair::new(endpoint_config.clone(), server_config());
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive(); // Flush any post-handshake frames
+
+    // Hold a client packet in flight so it can provoke a reset after the client is draining.
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    let (_, captured_ping) = pair
+        .server
+        .inbound
+        .pop_first()
+        .expect("client should have sent a ping");
+    pair.server.inbound.clear();
+
+    pair.server
+        .connections
+        .get_mut(&server_ch)
+        .unwrap()
+        .close(pair.time, VarInt(42), Bytes::new());
+    pair.drive_server();
+    pair.drive_client();
+    assert!(pair.client.draining_connections.contains(&client_ch));
+    assert!(!pair.client_conn_mut(client_ch).is_drained());
+
+    // The fresh endpoint uses the same reset key to answer the held packet with a real reset.
+    pair.server.endpoint = Endpoint::new(endpoint_config, Some(Arc::new(server_config())), true);
+    pair.server.inbound.clear();
+    pair.server.inbound.push(pair.time, captured_ping);
+    pair.drive_server();
+
+    // Process the reset without polling application events or advancing the draining timeout.
+    let now = pair.time;
+    pair.client.drive_incoming(now);
+    let conn = pair.client.connections.get_mut(&client_ch).unwrap();
+    for (_, mut events) in pair.client.conn_events.drain() {
+        for event in events.drain(..) {
+            conn.handle_event(event);
+        }
+    }
+    assert!(
+        conn.is_drained(),
+        "stateless reset must have been processed"
+    );
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt(42),
+                ..
+            })
+        })
+    );
+}
+
 #[test]
 fn export_keying_material() {
     let _guard = subscribe();
